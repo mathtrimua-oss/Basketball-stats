@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+opencv-python-headless
+ultralytics
+numpy
+pandas
+matplotlib
+aiofiles
+pydantic

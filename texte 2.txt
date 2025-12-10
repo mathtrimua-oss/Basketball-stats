@@ -1,0 +1,159 @@
+# processor.py
+import os, math, json
+from ultralytics import YOLO
+import matplotlib.pyplot as plt
+import pandas as pd
+from datetime import datetime
+
+MODEL_NAME = "yolov8n.pt"
+
+def process_video_sync(video_path, output_dir):
+    os.makedirs(output_dir, exist_ok=True)
+    model = YOLO(MODEL_NAME)
+
+    results = model.track(source=video_path, stream=True, persist=False)
+
+    ball_positions = []
+    player_positions = {}
+    tracks = {}
+    width = height = None
+    frame_idx = 0
+
+    for res in results:
+        img = res.orig_img
+        if width is None:
+            h, w = img.shape[:2]
+            width, height = w, h
+
+        dets = []
+        if hasattr(res, 'boxes') and res.boxes is not None:
+            for box in res.boxes:
+                cls = int(box.cls.cpu().numpy()) if hasattr(box, 'cls') else None
+                xyxy = box.xyxy.cpu().numpy().tolist()[0]
+                tid = int(box.id.cpu().numpy()) if hasattr(box, 'id') else None
+                dets.append({"class": cls, "xyxy": xyxy, "id": tid})
+
+        players = [d for d in dets if d['class']==0]
+        balls = [d for d in dets if d['class']==32]
+
+        if balls:
+            bx = (balls[0]['xyxy'][0] + balls[0]['xyxy'][2]) / 2
+            by = (balls[0]['xyxy'][1] + balls[0]['xyxy'][3]) / 2
+            ball_positions.append((frame_idx, bx/width, by/height))
+        else:
+            ball_positions.append((frame_idx, None, None))
+
+        player_list = []
+        for p in players:
+            pid = p.get('id')
+            cx = (p['xyxy'][0] + p['xyxy'][2]) / 2
+            cy = (p['xyxy'][1] + p['xyxy'][3]) / 2
+            player_list.append({"id": pid, "cx": cx/width, "cy": cy/height})
+            if pid is not None:
+                if pid not in tracks:
+                    tracks[pid] = {"frames":[], "positions":[]}
+                tracks[pid]["frames"].append(frame_idx)
+                tracks[pid]["positions"].append((cx/width, cy/height))
+
+        player_positions[frame_idx] = player_list
+        frame_idx += 1
+
+    # Détection simple des tirs
+    shot_events = []
+    for i in range(2, len(ball_positions)-2):
+        _, x1, y1 = ball_positions[i-2]
+        _, x2, y2 = ball_positions[i-1]
+        _, x3, y3 = ball_positions[i]
+        if y1 is None or y2 is None or y3 is None: continue
+        v1 = (y2 - y1)
+        v2 = (y3 - y2)
+        if abs(v1) > 0.002 and abs(v2) > 0.002 and (v1 < 0 and v2 > 0):
+            shot_events.append({"frame": i, "x": x2, "y": y2})
+
+    # Simplification
+    simplified = []
+    last = -999
+    for s in shot_events:
+        if s['frame'] - last > 6:
+            simplified.append(s)
+            last = s['frame']
+
+    shots = []
+    for s in simplified:
+        f = s['frame']
+        assigned = None
+        for back in range(0, 8):
+            fr = f-back
+            if fr in player_positions:
+                pp = player_positions[fr]
+                min_d = 1e9; best = None
+                for p in pp:
+                    if s['x'] is None or p['cx'] is None: continue
+                    d = math.hypot(s['x'] - p['cx'], s['y'] - p['cy'])
+                    if d < min_d:
+                        min_d = d; best = p
+                if best and min_d < 0.2:
+                    assigned = best['id']; break
+        shots.append({"frame": f, "x": s['x'], "y": s['y'], "shooter_id": assigned, "type": "2pt", "made": None})
+
+    for sh in shots:
+        if sh['x'] is None: continue
+        if sh['x'] < 0.12 or sh['x'] > 0.88:
+            sh['type'] = "3pt"
+
+    for sh in shots:
+        f = sh['frame']
+        made = False
+        for look in range(1, 40):
+            idx = f + look
+            if idx >= len(ball_positions): break
+            _, bx, by = ball_positions[idx]
+            if bx is None:
+                made = True
+                break
+        sh['made'] = made
+
+    stats = {}
+    for pid, tr in tracks.items():
+        stats[pid] = {"pts":0,"2pt":0,"3pt":0,"shots":[]}
+
+    for sh in shots:
+        pid = sh['shooter_id']
+        if pid is None: continue
+        pts = 3 if sh['type']=="3pt" else 2
+        stats.setdefault(pid, {"pts":0,"2pt":0,"3pt":0,"shots":[]})
+        if sh['made']:
+            stats[pid]["pts"] += pts
+            if sh['type']=="3pt": stats[pid]["3pt"] += 1
+            else: stats[pid]["2pt"] += 1
+        stats[pid]["shots"].append(sh)
+
+    # Sauvegarde
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.join(output_dir, f"analysis_{timestamp}")
+    json_path = base + ".json"
+    csv_path = base + ".csv"
+    shotchart_path = base + "_shotchart.png"
+
+    out = {"video": os.path.basename(video_path), "tracks": {str(k): v for k, v in tracks.items()}, "shots": shots, "stats": stats}
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+
+    rows = []
+    for pid, s in stats.items():
+        rows.append({"player_id": pid, "pts": s["pts"], "2pt": s["2pt"], "3pt": s["3pt"], "shots_count": len(s["shots"])})
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+    # Shot chart
+    fig = plt.figure(figsize=(6,10))
+    ax = fig.add_subplot(111)
+    ax.set_xlim(0,1); ax.set_ylim(1,0)
+    for sh in shots:
+        if sh['x'] is None: continue
+        c = 'green' if sh['made'] else 'red'
+        ax.scatter(sh['x'], sh['y'], c=c, s=40, alpha=0.8)
+    ax.set_title("Shot chart (coord relatives)")
+    plt.savefig(shotchart_path)
+    plt.close(fig)
+
+    return {"json": os.path.basename(json_path), "csv": os.path.basename(csv_path), "shotchart": os.path.basename(shotchart_path)}

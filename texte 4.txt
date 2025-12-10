@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Upload vidéo</title></head>
+<body style="font-family:system-ui,Arial;padding:16px">
+<h3>Uploader une vidéo (match)</h3>
+<form id="f" enctype="multipart/form-data">
+  <input type="file" name="file" id="file" accept="video/*"><br><br>
+  <button type="submit">Envoyer</button>
+</form>
+<pre id="res" style="white-space:pre-wrap;margin-top:12px"></pre>
+<script>
+document.getElementById('f').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  const file = document.getElementById('file').files[0];
+  if(!file) return alert('Choisis une vidéo');
+  const fd = new FormData();
+  fd.append('file', file);
+  document.getElementById('res').textContent = 'Upload en cours...';
+  try {
+    const r = await fetch('/upload', {method:'POST', body:fd});
+    const data = await r.json();
+    document.getElementById('res').textContent = JSON.stringify(data, null, 2);
+  } catch(err){
+    document.getElementById('res').textContent = 'Erreur: ' + err;
+  }
+});
+</script>
+</body>
+</html>
